@@ -10,6 +10,8 @@ package crtsh
 import (
 	"context"
 	"database/sql"
+	sqldriver "database/sql/driver"
+	"errors"
 	"fmt"
 	"log"
 	"path"
@@ -18,7 +20,7 @@ import (
 	"github.com/lanrat/certgraph/driver"
 	"github.com/lanrat/certgraph/fingerprint"
 	"github.com/lanrat/certgraph/status"
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 const connStr = "postgresql://guest@crt.sh/certwatch?sslmode=disable&fallback_application_name=certgraph&binary_parameters=yes"
@@ -75,10 +77,14 @@ func Driver(maxQueryResults int, timeout time.Duration, savePath string, include
 		d.savePath = savePath
 	}
 
-	d.db, err = sql.Open("postgres", connStr)
+	d.timeout = timeout
+
+	connector, err := pq.NewConnector(connStr)
 	if err != nil {
 		return nil, err
 	}
+	// every pooled connection gets the statement timeout, not just the first
+	d.db = sql.OpenDB(&timeoutConnector{Connector: connector, timeout: d.timeout})
 
 	// Configure connection pool to prevent resource leaks and optimize for concurrent usage
 	// Scale connections based on expected load patterns
@@ -87,9 +93,61 @@ func Driver(maxQueryResults int, timeout time.Duration, savePath string, include
 	d.db.SetConnMaxLifetime(30 * time.Minute) // Shorter lifetime for better connection health
 	d.db.SetConnMaxIdleTime(5 * time.Minute)  // Close idle connections sooner
 
-	err = d.setSQLTimeout(d.timeout.Seconds())
+	// connect now so an unreachable crt.sh is reported before crawling starts
+	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout(d.timeout))
+	defer cancel()
+	if err = d.db.PingContext(ctx); err != nil {
+		_ = d.db.Close()
+		return nil, err
+	}
 
-	return d, err
+	return d, nil
+}
+
+// connectTimeout returns how long Driver waits for its first connection to crt.sh
+func connectTimeout(timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		return time.Minute
+	}
+	return timeout
+}
+
+// timeoutConnector wraps a database/sql/driver.Connector so that every new
+// connection sets statement_timeout. A "SET statement_timeout" run with
+// sql.DB.Exec only reaches whichever pooled connection runs it.
+type timeoutConnector struct {
+	sqldriver.Connector
+	timeout time.Duration
+}
+
+// Connect opens a connection and sets its statement_timeout
+func (c *timeoutConnector) Connect(ctx context.Context) (sqldriver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if stmt := statementTimeoutSQL(c.timeout); stmt != "" {
+		execer, ok := conn.(sqldriver.ExecerContext)
+		if !ok {
+			_ = conn.Close()
+			return nil, errors.New("crtsh: database connection cannot set statement_timeout")
+		}
+		if _, err = execer.ExecContext(ctx, stmt, nil); err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("crtsh: setting statement_timeout: %w", err)
+		}
+	}
+	return conn, nil
+}
+
+// statementTimeoutSQL returns the SQL that limits each statement to timeout,
+// or "" for no limit
+func statementTimeoutSQL(timeout time.Duration) string {
+	ms := timeout.Milliseconds()
+	if ms <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("SET statement_timeout TO %d", ms)
 }
 
 func (d *crtsh) GetName() string {
@@ -102,11 +160,6 @@ func (d *crtsh) Close() error {
 		return d.db.Close()
 	}
 	return nil
-}
-
-func (d *crtsh) setSQLTimeout(sec float64) error {
-	_, err := d.db.Exec(fmt.Sprintf("SET statement_timeout TO %f;", (1000 * sec)))
-	return err
 }
 
 func (d *crtsh) QueryDomain(ctx context.Context, domain string) (driver.Result, error) {

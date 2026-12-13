@@ -21,13 +21,17 @@ OPTIONS:
   -cdn
      include certificates from CDNs
   -censys-appid string
-     censys API AppID
+     censys API AppID (or set $CENSYS_API_ID)
   -censys-secret string
-     censys API Secret
+     censys API Secret (or set $CENSYS_API_SECRET)
   -ct-expired
      include expired certificates in certificate transparency search
   -ct-subdomains
      include sub-domains in certificate transparency search
+  -ctlogs-key string
+     ctlogs.dev API key (or set $CTLOGS_API_KEY)
+  -ctlogs-timeout uint
+     seconds allowed for each domain's ctlogs.dev searches and certificate lookups (default 120)
   -depth uint
      maximum BFS depth to go (default 5)
   -details
@@ -35,7 +39,7 @@ OPTIONS:
   -dns
      check for DNS records to determine if domain is registered
   -driver string
-     driver(s) to use [crtsh, smtp, censys, http] (default "http")
+     driver(s) to use [crtsh, smtp, censys, ctlogs, http] (default "http")
   -json
      print the graph as json, can be used for graph in web UI
   -parallel uint
@@ -69,6 +73,24 @@ CertGraph has multiple options for querying SSL certificates. The driver is resp
 * **censys** this driver searches Certificate Transparency logs via [censys.io](https://search.censys.io/certificates). No packets are sent to any of the domains when using this driver. Requires Censys API keys
 
 * **crtsh** this driver searches Certificate Transparency logs via [crt.sh](https://crt.sh/). No packets are sent to any of the domains when using this driver
+
+* **ctlogs** this driver searches Certificate Transparency logs via the [ctlogs.dev](https://ctlogs.dev/) API. No packets are sent to any of the domains when using this driver. It works without an API key within a small daily allowance; a key from [ctlogs.dev](https://account.ctlogs.dev/) raises the limits. Each new certificate found costs one API request, and a warning is printed when requests are rate limited, after which ctlogs.dev queries are skipped until the limit resets. Without a Pro plan, `-ct-expired` only finds certificates that expired in the last 90 days
+
+Multiple drivers can be combined, e.g. `-driver crtsh,ctlogs`. If one driver fails for a domain the results of the others are still used.
+
+### API keys
+
+Drivers that need credentials read them from environment variables, which is preferred over flags, as flags are visible in the process list and shell history. Secret values are never printed, and are redacted from the command recorded in `-json` output.
+
+| Driver | Environment variables | Flags |
+| --- | --- | --- |
+| censys | `CENSYS_API_ID`, `CENSYS_API_SECRET` | `-censys-appid`, `-censys-secret` |
+| ctlogs | `CTLOGS_API_KEY` (optional) | `-ctlogs-key` |
+
+```console
+export CTLOGS_API_KEY=...
+certgraph -driver ctlogs -ct-subdomains example.com
+```
 
 ## Example
 

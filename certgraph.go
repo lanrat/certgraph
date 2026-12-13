@@ -3,7 +3,7 @@
 // CertGraph discovers SSL certificates by building a directed graph where each domain is a node
 // and the certificate alternative names are edges to other domain nodes. It supports multiple
 // data sources including direct HTTPS connections, SMTP STARTTLS, and Certificate Transparency
-// logs via crt.sh and Censys.
+// logs via crt.sh, ctlogs.dev and Censys.
 //
 // The tool is designed for security reconnaissance and certificate discovery, helping to map
 // an organization's certificate usage and discover related domains through certificate
@@ -27,6 +27,7 @@ import (
 	"github.com/lanrat/certgraph/driver"
 	"github.com/lanrat/certgraph/driver/censys"
 	"github.com/lanrat/certgraph/driver/crtsh"
+	"github.com/lanrat/certgraph/driver/ctlogs"
 	"github.com/lanrat/certgraph/driver/http"
 	"github.com/lanrat/certgraph/driver/multi"
 	"github.com/lanrat/certgraph/driver/smtp"
@@ -228,6 +229,8 @@ func getDriverSingle(name string) (driver.Driver, error) {
 	switch name {
 	case "crtsh":
 		d, err = crtsh.Driver(1000, config.timeout, config.savePath, config.includeCTSubdomains, config.includeCTExpired)
+	case "ctlogs":
+		d, err = ctlogs.Driver(1000, config.timeout, config.savePath, config.includeCTSubdomains, config.includeCTExpired)
 	case "http":
 		d, err = http.Driver(config.timeout, config.savePath)
 	case "smtp":
@@ -391,7 +394,8 @@ func visit(domainNode *graph.DomainNode) {
 
 	// perform cert search
 	// TODO do pagination in multiple threads to not block on long searches
-	ctx, cancel := context.WithTimeout(context.Background(), config.timeout)
+	// some drivers, such as rate limited APIs, ask for longer than -timeout
+	ctx, cancel := context.WithTimeout(context.Background(), driver.QueryTimeout(certDriver, config.timeout))
 	defer cancel()
 	results, err := certDriver.QueryDomain(ctx, domainNode.Domain)
 	if err != nil {
@@ -543,7 +547,8 @@ func generateGraphMetadata() map[string]interface{} {
 	data["version"] = version
 	data["website"] = "https://lanrat.github.io/certgraph/"
 	data["scan_date"] = time.Now().UTC()
-	data["command"] = strings.Join(os.Args, " ")
+	// secrets such as API keys passed as flags must not end up in the output
+	data["command"] = strings.Join(driver.RedactArgs(os.Args), " ")
 	options := make(map[string]interface{})
 	options["parallel"] = config.parallel
 	options["driver"] = config.driver

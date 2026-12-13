@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/lanrat/certgraph/fingerprint"
 	"github.com/lanrat/certgraph/status"
@@ -30,6 +31,26 @@ type Driver interface {
 
 	// GetName returns the name of the driver
 	GetName() string
+}
+
+// QueryTimeouter is optionally implemented by drivers that need longer than the
+// global -timeout to answer QueryDomain and the QueryCert calls that follow it,
+// such as rate limited APIs that must make several requests one after another.
+type QueryTimeouter interface {
+	// QueryTimeout returns the time to allow for one domain's queries
+	QueryTimeout() time.Duration
+}
+
+// QueryTimeout returns the time to allow for one domain's queries with d:
+// d's own QueryTimeout when d implements QueryTimeouter and asks for longer
+// than def, otherwise def.
+func QueryTimeout(d Driver, def time.Duration) time.Duration {
+	if t, ok := d.(QueryTimeouter); ok {
+		if dt := t.QueryTimeout(); dt > def {
+			return dt
+		}
+	}
+	return def
 }
 
 // Result is a sub-driver that allows querying certificate details from a previously queried domain
