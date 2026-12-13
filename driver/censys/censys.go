@@ -10,7 +10,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -32,8 +31,8 @@ var debug = false
 var (
 	defaultHTTPClient = &http.Client{}
 
-	appID  = flag.String("censys-appid", "", "censys API AppID")
-	secret = flag.String("censys-secret", "", "censys API Secret")
+	appID  = driver.NewSecret("censys-appid", "CENSYS_API_ID", "censys API AppID")
+	secret = driver.NewSecret("censys-secret", "CENSYS_API_SECRET", "censys API Secret")
 )
 
 func init() {
@@ -92,12 +91,14 @@ func domainSearchParam(domain string, includeExpired, includeSubdomain bool) cer
 
 // Driver creates a new CT driver for censys
 func Driver(savePath string, includeSubdomains, includeExpired bool) (driver.Driver, error) {
-	if *appID == "" || *secret == "" {
-		return nil, fmt.Errorf("censys requires an appID and secret to run")
-	}
 	d := new(censys)
-	d.appID = *appID
-	d.secret = *secret
+	d.appID = appID.Value()
+	d.secret = secret.Value()
+	if d.appID == "" || d.secret == "" {
+		return nil, fmt.Errorf("censys requires an API ID and secret: set $%s and $%s (or -%s and -%s)",
+			appID.EnvName(), secret.EnvName(), appID.FlagName(), secret.FlagName())
+	}
+	d.save = len(savePath) > 0
 	d.savePath = savePath
 	d.includeSubdomains = includeSubdomains
 	d.includeExpired = includeExpired

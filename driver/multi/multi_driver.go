@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/lanrat/certgraph/driver"
 	"github.com/lanrat/certgraph/fingerprint"
 	"github.com/lanrat/certgraph/status"
-	"golang.org/x/sync/errgroup"
 )
 
 // multiDriver combines multiple certificate discovery drivers into a single interface.
@@ -38,29 +38,55 @@ func (d *multiDriver) GetName() string {
 	return fmt.Sprintf("multi[%s]", strings.Join(names, ","))
 }
 
-// QueryDomain executes domain queries against all drivers concurrently.
-// Returns a merged result containing certificates and status information from all drivers.
-func (d *multiDriver) QueryDomain(ctx context.Context, domain string) (driver.Result, error) {
-	r := newResult(domain)
-	group, ctx := errgroup.WithContext(ctx)
-	for _, d := range d.drivers {
-		goFunc := func(localDriver driver.Driver) func() error {
-			return func() error {
-				return func(localDriver driver.Driver) error {
-					result, err := localDriver.QueryDomain(ctx, domain)
-					if err != nil {
-						return err
-					}
-					return r.add(result)
-				}(localDriver)
-			}
-		}
-
-		group.Go(goFunc(d))
+// QueryTimeout returns the longest query timeout any combined driver asks for,
+// so that a slow driver is not cut short by the others' timeout.
+func (d *multiDriver) QueryTimeout() time.Duration {
+	var longest time.Duration
+	for _, child := range d.drivers {
+		longest = max(longest, driver.QueryTimeout(child, 0))
 	}
-	err := group.Wait()
-	if err != nil {
-		return nil, err
+	return longest
+}
+
+// QueryDomain executes domain queries against all drivers concurrently.
+// Returns a merged result containing certificates and status information from
+// the drivers that succeeded. A driver that fails is recorded as an Error status
+// for the domain, and the other drivers' results are kept. An error is only
+// returned when every driver fails.
+func (d *multiDriver) QueryDomain(ctx context.Context, domain string) (driver.Result, error) {
+	results := make([]driver.Result, len(d.drivers))
+	errs := make([]error, len(d.drivers))
+	var wg sync.WaitGroup
+	for i, child := range d.drivers {
+		wg.Add(1)
+		go func(i int, child driver.Driver) {
+			defer wg.Done()
+			results[i], errs[i] = child.QueryDomain(ctx, domain)
+		}(i, child)
+	}
+	wg.Wait()
+
+	// merge in driver order so the output does not depend on which driver answered first
+	r := newResult(domain)
+	var failures []error
+	for i, child := range d.drivers {
+		if errs[i] != nil {
+			err := fmt.Errorf("%s: %w", child.GetName(), errs[i])
+			failures = append(failures, err)
+			r.driverStatuses = append(r.driverStatuses, status.NewMap(domain, status.NewMeta(status.ERROR, err.Error())))
+			continue
+		}
+		if results[i] == nil {
+			continue
+		}
+		if err := r.add(results[i]); err != nil {
+			err = fmt.Errorf("%s: %w", child.GetName(), err)
+			failures = append(failures, err)
+			r.driverStatuses = append(r.driverStatuses, status.NewMap(domain, status.NewMeta(status.ERROR, err.Error())))
+		}
+	}
+	if len(r.results) == 0 && len(failures) > 0 {
+		return nil, errors.Join(failures...)
 	}
 	return r, nil
 }
@@ -71,36 +97,36 @@ func newResult(host string) *multiResult {
 	r.host = host
 	r.results = make([]driver.Result, 0, 2)
 	r.fingerprints = make(driver.FingerprintMap)
-	r.seenFPs = make(map[fingerprint.Fingerprint]bool)
+	r.sources = make(map[fingerprint.Fingerprint][]int)
 	return r
 }
 
 // multiResult aggregates results from multiple drivers for a single domain query.
-// It provides thread-safe access to merged certificate fingerprints and related data.
+// It is filled in by QueryDomain before it is returned, and only read after that.
 type multiResult struct {
-	host           string                           // The queried domain
-	results        []driver.Result                  // Results from individual drivers
-	resultLock     sync.Mutex                       // Protects results and fingerprints maps
-	fingerprints   driver.FingerprintMap            // Merged fingerprints from all drivers
-	seenFPs        map[fingerprint.Fingerprint]bool // Tracks fingerprints to prevent duplicates
-	driverStatuses []status.Map                     // Individual driver status reports
+	host           string                            // The queried domain
+	results        []driver.Result                   // Results from the drivers that succeeded, in driver order
+	fingerprints   driver.FingerprintMap             // Merged fingerprints from all drivers
+	sources        map[fingerprint.Fingerprint][]int // Indexes in results of the results that reported each fingerprint
+	driverStatuses []status.Map                      // Individual driver status reports
 }
 
 // add merges a driver result into this multiResult instance.
-// Thread-safe method that combines fingerprints and stores the result.
 func (c *multiResult) add(r driver.Result) error {
-	c.resultLock.Lock()
-	defer c.resultLock.Unlock()
 	fpm, err := r.GetFingerprints()
 	if err != nil {
 		return err
 	}
+	index := len(c.results)
 	for domain := range fpm {
 		for _, fp := range fpm[domain] {
-			// Check if we've already seen this fingerprint to dedupe across drivers
-			if !c.seenFPs[fp] {
-				c.seenFPs[fp] = true
+			// dedupe across drivers, but remember every driver that reported it
+			sources := c.sources[fp]
+			if len(sources) == 0 {
 				c.fingerprints.Add(domain, fp)
+			}
+			if len(sources) == 0 || sources[len(sources)-1] != index {
+				c.sources[fp] = append(sources, index)
 			}
 		}
 	}
@@ -111,19 +137,39 @@ func (c *multiResult) add(r driver.Result) error {
 	return nil
 }
 
-// QueryCert attempts to retrieve certificate details from any of the drivers.
-// Returns the first successful result found among the combined drivers.
+// QueryCert retrieves certificate details from the drivers that reported the
+// fingerprint, in driver order. A driver that fails, or that knows the
+// certificate but none of its names, is skipped in favor of the next one.
 func (c *multiResult) QueryCert(ctx context.Context, fp fingerprint.Fingerprint) (*driver.CertResult, error) {
-	for _, result := range c.results {
-		cr, err := result.QueryCert(ctx, fp)
+	sources := c.sources[fp]
+	if len(sources) == 0 {
+		return nil, fmt.Errorf("certificate %s was not found by any driver", fp.HexString())
+	}
+	var empty *driver.CertResult
+	var errs []error
+	for _, index := range sources {
+		cr, err := c.results[index].QueryCert(ctx, fp)
 		if err != nil {
-			return nil, err
+			errs = append(errs, err)
+			continue
 		}
-		if cr != nil {
+		if cr == nil {
+			continue
+		}
+		if len(cr.Domains) > 0 {
 			return cr, nil
 		}
+		if empty == nil {
+			empty = cr
+		}
 	}
-	return nil, errors.New("unable to find working driver with QueryCert()")
+	if empty != nil {
+		return empty, nil
+	}
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+	return nil, fmt.Errorf("no driver returned details for certificate %s", fp.HexString())
 }
 
 // GetFingerprints returns the merged fingerprint map from all drivers.
@@ -134,9 +180,6 @@ func (c *multiResult) GetFingerprints() (driver.FingerprintMap, error) {
 // GetStatus returns a comprehensive status map including individual driver statuses.
 // Provides detailed reporting for each driver used in the multi-driver query.
 func (c *multiResult) GetStatus() status.Map {
-	c.resultLock.Lock()
-	defer c.resultLock.Unlock()
-
 	// Create main multi-driver status
 	multiStatus := status.NewMap(c.host, status.New(status.MULTI))
 
